@@ -362,6 +362,88 @@ async function sendBookingEmails(booking) {
   }
 }
 
+// ---- WhatsApp booking alerts via CallMeBot (free; sends only to numbers that activated it) ----
+// Set WHATSAPP_ALERTS in Vercel as "phone:apikey" pairs separated by commas, e.g.
+//   WHATSAPP_ALERTS=917709597174:1234567,919960973828:7654321
+// Leave it empty to turn alerts off.
+const https = require('https');
+
+function getWhatsappRecipients() {
+  return (process.env.WHATSAPP_ALERTS || '')
+    .split(',')
+    .map(pair => pair.trim())
+    .filter(Boolean)
+    .map(pair => {
+      const [phone, apikey] = pair.split(':').map(x => (x || '').trim());
+      return { phone: phone.replace(/[^\d]/g, ''), apikey };
+    })
+    .filter(r => r.phone && r.apikey);
+}
+
+function callMeBot({ phone, apikey }, text) {
+  const url = `https://api.callmebot.com/whatsapp.php?phone=%2B${phone}&text=${encodeURIComponent(text)}&apikey=${encodeURIComponent(apikey)}`;
+  return new Promise(resolve => {
+    const req = https.get(url, res => {
+      let body = '';
+      res.on('data', chunk => { body += chunk; });
+      res.on('end', () => {
+        const ok = res.statusCode >= 200 && res.statusCode < 300 && !/error|invalid|not\s+activated|blocked|paused/i.test(body);
+        if (!ok) console.error(`WhatsApp alert to ${phone} failed (${res.statusCode}): ${body.slice(0, 200)}`);
+        resolve(ok);
+      });
+    });
+    req.setTimeout(8000, () => { req.destroy(new Error('timeout')); });
+    req.on('error', err => {
+      console.error(`WhatsApp alert to ${phone} failed: ${err.message}`);
+      resolve(false);
+    });
+  });
+}
+
+function bookingAlertText(booking) {
+  const fmt = date => new Date(date).toLocaleDateString('en-IN', {
+    weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata'
+  });
+  const nights = Math.round((booking.checkOutDate - booking.checkInDate) / (1000 * 60 * 60 * 24));
+  const ref = `KYN-${booking._id.toString().slice(-6).toUpperCase()}`;
+  const guests = [
+    booking.adults ? `${booking.adults} adult${booking.adults > 1 ? 's' : ''}` : null,
+    booking.children ? `${booking.children} child${booking.children > 1 ? 'ren' : ''}` : null
+  ].filter(Boolean).join(', ');
+  const payment = booking.paymentMethod === 'online' ? 'UPI (check payment screenshot in email)' : 'Pay at hotel';
+  const arrival = booking.arrivalTime
+    ? new Date(booking.arrivalTime).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Kolkata' })
+    : null;
+  return [
+    '*New booking - Kedarling Yatri Nivas*',
+    '',
+    `*Booking ID:* ${ref}`,
+    `*Name:* ${booking.customerName}`,
+    `*Mobile:* ${booking.customerPhone}`,
+    `*Check-in:* ${fmt(booking.checkInDate)}`,
+    `*Check-out:* ${fmt(booking.checkOutDate)} (${nights} night${nights > 1 ? 's' : ''})`,
+    guests ? `*Guests:* ${guests}` : null,
+    `*Rooms:* ${booking.roomCategory} ${booking.roomType} - ${booking.selectedRooms.map(r => r.roomNumber).join(', ')}`,
+    `*Total:* Rs ${Number(booking.totalAmount).toLocaleString('en-IN')}`,
+    `*Payment:* ${payment}`,
+    arrival ? `*Arrival:* ${arrival}` : null,
+    booking.specialRequests ? `*Requests:* ${booking.specialRequests}` : null
+  ].filter(line => line !== null).join('\n');
+}
+
+async function sendWhatsappAlerts(booking) {
+  const recipients = getWhatsappRecipients();
+  if (!recipients.length) return false;
+  try {
+    const text = bookingAlertText(booking);
+    const results = await Promise.all(recipients.map(r => callMeBot(r, text)));
+    return results.some(Boolean);
+  } catch (error) {
+    console.error('WhatsApp alert error:', error.message);
+    return false;
+  }
+}
+
 // Initialize rooms with Suite and Standard categories
 async function initializeRooms() {
   try {
@@ -592,13 +674,17 @@ app.post('/api/bookings', upload.single('paymentProof'), async (req, res) => {
 
     await session.commitTransaction();
 
-    // Send emails
-    const emailSent = await sendBookingEmails(savedBooking);
+    // Send emails and WhatsApp alerts (failures never block the booking)
+    const [emailSent, whatsappAlertSent] = await Promise.all([
+      sendBookingEmails(savedBooking),
+      sendWhatsappAlerts(savedBooking)
+    ]);
 
     const { paymentProof, ...bookingData } = savedBooking.toObject();
     res.status(201).json({
       ...bookingData,
       emailSent,
+      whatsappAlertSent,
       message: 'Booking created successfully'
     });
 
