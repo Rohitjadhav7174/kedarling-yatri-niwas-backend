@@ -1,12 +1,14 @@
 @echo off
-REM Double-click to start. Keeps the notifier running and restarts it if it stops.
+REM Double-click to start. A setup page opens in your browser.
+REM Keeps running and restarts by itself if it stops. Close this window to stop.
 cd /d "%~dp0"
-if not exist node_modules (
-  set PUPPETEER_SKIP_DOWNLOAD=1
-  call npm install --no-audit --no-fund
-)
+echo Starting Kedarling WhatsApp messages... (first time takes a minute)
+set PUPPETEER_SKIP_DOWNLOAD=1
+call npm install --no-audit --no-fund --silent >nul 2>&1
+set OPEN=
 :loop
-node notifier.js
-echo Notifier stopped. Restarting in 10 seconds... (close this window to stop)
-timeout /t 10 /nobreak >nul
+node notifier.js %OPEN%
+set OPEN=--no-open
+echo Stopped. Restarting in 5 seconds... (close this window to stop)
+timeout /t 5 /nobreak >nul
 goto loop

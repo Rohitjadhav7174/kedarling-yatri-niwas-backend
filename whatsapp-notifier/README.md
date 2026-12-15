@@ -1,37 +1,24 @@
-# Kedarling WhatsApp notifier
+# Kedarling WhatsApp messages
 
-Sends WhatsApp messages automatically when a new booking is made:
+Sends a WhatsApp message automatically for every new booking: an alert to the hotel,
+and (optional) a confirmation to the guest. No API key needed.
 
-- an **alert to the hotel** (numbers in `ALERT_NUMBERS`)
-- a **confirmation to the guest** (if `SEND_TO_GUEST=true`)
+## Start
 
-It works like WhatsApp Web: you link a phone once by scanning a QR code. No API key is needed.
+- **Mac:** double-click `start-mac.command`
+- **Windows:** double-click `start-windows.bat`
 
-> **Important:** WhatsApp does not officially allow automated tools like this, so the number
-> can get banned. Use a **spare WhatsApp number**, not the main hotel number. Messages are sent
-> slowly (4–8 seconds apart) to keep the risk low.
+A setup page opens in your browser (http://localhost:3005). Follow the 4 steps on it:
 
-## Needs
+1. **Link WhatsApp** – scan the QR code with the phone that will send messages
+   (WhatsApp → Settings → Linked devices → Link a device)
+2. **Who gets the messages** – hotel alert numbers
+3. **Test** – click "Send test message"
+4. **Connect to your bookings** – paste `MONGODB_URI` from Vercel (backend project → Settings → Environment Variables)
 
-- A computer that stays **on and connected to the internet** (Mac or Windows)
-- [Node.js](https://nodejs.org) (LTS version) and Google Chrome installed
-- The database link `MONGODB_URI` (Vercel → backend project → Settings → Environment Variables)
+Leave the black window open and the computer on. To stop, close the black window.
 
-## Setup (once)
+> Use a **spare WhatsApp number** for sending. WhatsApp does not officially allow
+> automated tools, so a number can get banned.
 
-1. Copy `.env.example` to `.env` and fill in `MONGODB_URI` and `ALERT_NUMBERS`.
-2. Start it:
-   - **Mac:** double-click `start-mac.command`
-   - **Windows:** double-click `start-windows.bat`
-3. A QR code appears. On the phone you want to send from, open
-   **WhatsApp → Settings → Linked devices → Link a device** and scan it.
-4. When it says **"WhatsApp ready"**, leave the window open. Done.
-
-The link is remembered (folder `.whatsapp-session`), so next time it starts without a QR code.
-
-## Useful
-
-- `npm run preview` shows the messages for the latest booking without sending anything.
-- `sent-bookings.json` remembers which bookings were already messaged, so nobody gets a message twice.
-  On the very first start, older bookings are skipped.
-- To link a different phone: close the window, delete the `.whatsapp-session` folder, start again.
+Needs [Node.js](https://nodejs.org) (LTS) and Google Chrome on the computer.

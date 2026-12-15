@@ -9,6 +9,9 @@
  *
  * Run:  npm start          (normal)
  *       npm run preview    (shows the messages for the latest booking, sends nothing)
+ *
+ * A setup page opens at http://localhost:3005 to paste the database link, scan the QR code
+ * and send a test message.
  */
 require('dotenv').config({ path: require('path').join(__dirname, '.env') });
 const fs = require('fs');
@@ -133,19 +136,93 @@ function saveState(state) {
   fs.writeFileSync(STATE_FILE, JSON.stringify({ since: state.since.toISOString(), sent }, null, 2));
 }
 
+// ---------------------------------------------------------------- settings (.env)
+
+const ENV_FILE = path.join(__dirname, '.env');
+
+function saveEnv(values) {
+  let text = '';
+  try {
+    text = fs.readFileSync(ENV_FILE, 'utf8');
+  } catch (e) {
+    text = '';
+  }
+  for (const [key, value] of Object.entries(values)) {
+    const line = `${key}=${String(value).replace(/\r?\n/g, '').trim()}`;
+    const re = new RegExp(`^${key}=.*$`, 'm');
+    text = re.test(text) ? text.replace(re, line) : `${text.replace(/\s*$/, '')}\n${line}\n`;
+    process.env[key] = String(value).trim();
+  }
+  fs.writeFileSync(ENV_FILE, text.replace(/^\n+/, ''));
+}
+
+function reloadConfig() {
+  config.mongoUri = (process.env.MONGODB_URI || '').trim();
+  config.alertNumbers = (process.env.ALERT_NUMBERS || '').split(',').map(toWhatsappNumber).filter(Boolean);
+  config.sendToGuest = !/^(false|no|0)$/i.test((process.env.SEND_TO_GUEST || 'true').trim());
+}
+
+// ---------------------------------------------------------------- live status (shown on the setup page)
+
+const status = {
+  whatsapp: 'starting', // starting | qr | ready | error
+  whatsappNote: '',
+  qr: null, // data URL of the QR image
+  linkedNumber: '',
+  db: 'missing', // missing | connecting | ok | error
+  dbNote: '',
+  lastCheck: null,
+  sentCount: 0,
+  recent: [], // last messages sent
+};
+
+function remember(entry) {
+  status.recent.unshift({ at: new Date().toISOString(), ...entry });
+  status.recent = status.recent.slice(0, 15);
+}
+
 // ---------------------------------------------------------------- database
 
+let db = { client: null, bookings: null };
+
 async function connectDb() {
-  if (!config.mongoUri) {
-    console.error('\nMONGODB_URI is missing. Copy .env.example to .env and fill it in.\n');
-    process.exit(1);
+  reloadConfig();
+  if (db.client) {
+    try {
+      await db.client.close();
+    } catch (e) {
+      /* ignore */
+    }
+    db = { client: null, bookings: null };
   }
-  const client = new MongoClient(config.mongoUri, { serverSelectionTimeoutMS: 15000 });
-  await client.connect();
-  const db = client.db(); // database named in the link
-  const bookings = db.collection('bookings');
-  await bookings.estimatedDocumentCount();
-  return { client, bookings };
+  if (!config.mongoUri) {
+    status.db = 'missing';
+    status.dbNote = '';
+    return false;
+  }
+  status.db = 'connecting';
+  status.dbNote = '';
+  try {
+    const client = new MongoClient(config.mongoUri, { serverSelectionTimeoutMS: 15000 });
+    await client.connect();
+    const bookings = client.db().collection('bookings');
+    await bookings.estimatedDocumentCount();
+    db = { client, bookings };
+    status.db = 'ok';
+    log('Connected to the bookings database.');
+    return true;
+  } catch (e) {
+    status.db = 'error';
+    status.dbNote = /auth/i.test(e.message)
+      ? 'The database link has a wrong username or password. Please copy it again from Vercel.'
+      : /ENOTFOUND|Invalid scheme|URI|parse/i.test(e.message)
+      ? 'This database link does not look right. Please copy the whole MONGODB_URI value again from Vercel.'
+      : /timed out|Server selection/i.test(e.message)
+      ? 'Could not reach the database. Check the internet connection, or allow access from anywhere (0.0.0.0/0) in MongoDB Atlas → Network Access.'
+      : `Could not connect: ${e.message}`;
+    log('Database connection failed:', e.message);
+    return false;
+  }
 }
 
 // ---------------------------------------------------------------- whatsapp
@@ -188,11 +265,13 @@ function chromeUserAgent(chrome) {
 
 function startWhatsapp() {
   const { Client, LocalAuth } = require('whatsapp-web.js');
-  const qrcode = require('qrcode-terminal');
+  const QRCode = require('qrcode');
   const chrome = findChrome();
   if (!chrome) {
-    console.error('\nGoogle Chrome was not found. Install Chrome or set CHROME_PATH in .env\n');
-    process.exit(1);
+    status.whatsapp = 'error';
+    status.whatsappNote = 'Google Chrome is not installed on this computer. Please install Chrome and start again.';
+    log(status.whatsappNote);
+    return null;
   }
 
   const client = new Client({
@@ -203,35 +282,53 @@ function startWhatsapp() {
     puppeteer: { executablePath: chrome, headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] },
   });
 
-  client.on('qr', (qr) => {
-    console.log('\nScan this QR code with WhatsApp on the phone you want to send from:');
-    console.log('WhatsApp > Settings > Linked devices > Link a device\n');
-    qrcode.generate(qr, { small: true });
+  client.on('qr', async (qr) => {
+    status.whatsapp = 'qr';
+    status.qr = await QRCode.toDataURL(qr, { width: 360, margin: 1 });
+    log('Waiting for QR code scan (see the setup page).');
   });
-  client.on('authenticated', () => log('WhatsApp linked.'));
+  client.on('authenticated', () => {
+    status.whatsapp = 'starting';
+    status.whatsappNote = 'Linked! Loading your chats…';
+    status.qr = null;
+    log('WhatsApp linked.');
+  });
   client.on('auth_failure', (m) => {
-    log('WhatsApp login failed:', m, '– delete the .whatsapp-session folder and start again.');
-    process.exit(1);
+    status.whatsapp = 'error';
+    status.whatsappNote = 'WhatsApp login failed. Click "Link a different phone" and scan again.';
+    log('WhatsApp login failed:', m);
+  });
+  client.on('ready', () => {
+    status.whatsapp = 'ready';
+    status.whatsappNote = '';
+    status.qr = null;
+    status.linkedNumber = client.info && client.info.wid ? client.info.wid.user : '';
+    log(`WhatsApp ready (${status.linkedNumber}).`);
   });
   client.on('disconnected', (reason) => {
     log('WhatsApp disconnected:', reason, '– restarting…');
     process.exit(1); // the start script restarts us
   });
 
-  return new Promise((resolve) => {
-    client.on('ready', () => resolve(client));
-    client.initialize();
+  client.initialize().catch((e) => {
+    status.whatsapp = 'error';
+    status.whatsappNote = `WhatsApp could not start: ${e.message}`;
+    log(status.whatsappNote);
+    setTimeout(() => process.exit(1), 5000); // restart and try again
   });
+  return client;
 }
 
 async function send(client, number, text) {
   const id = await client.getNumberId(number);
   if (!id) {
     log(`  ✗ ${number} is not on WhatsApp`);
+    remember({ to: number, ok: false, what: 'not on WhatsApp' });
     return false;
   }
   await client.sendMessage(id._serialized, text);
   log(`  ✓ sent to ${number}`);
+  status.sentCount += 1;
   return true;
 }
 
@@ -251,9 +348,12 @@ async function processNewBookings(client, bookings, state) {
     const results = { at: new Date().toISOString(), hotel: [], guest: null };
     for (const n of config.alertNumbers) {
       try {
-        results.hotel.push([n, await send(client, n, hotelAlert(b))]);
+        const ok = await send(client, n, hotelAlert(b));
+        results.hotel.push([n, ok]);
+        if (ok) remember({ to: n, ok: true, what: `Hotel alert ${d.ref}` });
       } catch (e) {
         log(`  ✗ alert to ${n} failed: ${e.message}`);
+        remember({ to: n, ok: false, what: `Hotel alert ${d.ref}: ${e.message}` });
         results.hotel.push([n, false]);
       }
       await randomPause();
@@ -263,6 +363,7 @@ async function processNewBookings(client, bookings, state) {
       if (guest) {
         try {
           results.guest = await send(client, guest, guestMessage(b));
+          if (results.guest) remember({ to: guest, ok: true, what: `Guest confirmation ${d.ref}` });
         } catch (e) {
           log(`  ✗ guest message failed: ${e.message}`);
           results.guest = false;
@@ -277,45 +378,255 @@ async function processNewBookings(client, bookings, state) {
   saveState(state);
 }
 
+// ---------------------------------------------------------------- setup page
+
+const PORT = parseInt(process.env.SETUP_PORT, 10) || 3005;
+
+const PAGE = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Kedarling WhatsApp messages</title>
+<style>
+  *{box-sizing:border-box} body{margin:0;font-family:-apple-system,Segoe UI,Roboto,sans-serif;background:#FBF6EE;color:#221A17}
+  header{background:#6B0F1A;color:#fff;padding:18px 24px;font-size:20px;font-weight:600}
+  header small{display:block;font-weight:400;font-size:14px;color:#E0BE73;margin-top:2px}
+  main{max-width:760px;margin:24px auto;padding:0 16px}
+  .card{background:#fff;border:1px solid #E8DDCC;border-radius:10px;padding:20px 22px;margin-bottom:16px}
+  .step{display:flex;gap:14px;align-items:flex-start}
+  .num{flex:0 0 34px;height:34px;border-radius:50%;background:#C9973A;color:#fff;display:grid;place-items:center;font-weight:700}
+  .num.done{background:#1FA855} h2{margin:4px 0 8px;font-size:18px} p{margin:6px 0;line-height:1.5;color:#4b403b}
+  input[type=text]{width:100%;padding:12px;border:1px solid #d9ccb8;border-radius:8px;font-size:15px;margin:6px 0}
+  button{background:#6B0F1A;color:#fff;border:0;border-radius:8px;padding:12px 20px;font-size:15px;cursor:pointer}
+  button.green{background:#1FA855} button.link{background:none;color:#6B0F1A;text-decoration:underline;padding:6px 0}
+  button:disabled{opacity:.5;cursor:default}
+  .ok{color:#178A45;font-weight:600} .bad{color:#B42318;font-weight:600} .muted{color:#7a6d66;font-size:14px}
+  .qr{display:block;margin:12px 0;width:300px;max-width:100%;border:8px solid #fff;box-shadow:0 0 0 1px #E8DDCC}
+  ol{margin:6px 0 0;padding-left:20px;line-height:1.7} table{width:100%;border-collapse:collapse;font-size:14px}
+  td{padding:6px 4px;border-top:1px solid #f0e8dc} label{display:flex;gap:8px;align-items:center;margin:8px 0}
+</style></head><body>
+<header>Kedarling WhatsApp messages<small>Sends a WhatsApp message automatically for every new booking</small></header>
+<main>
+  <div class="card step"><div class="num" id="n1">1</div><div style="flex:1">
+    <h2>Link WhatsApp</h2><div id="waState"></div>
+  </div></div>
+
+  <div class="card step"><div class="num" id="n2">2</div><div style="flex:1">
+    <h2>Who gets the messages</h2>
+    <p>Hotel alert numbers (comma separated):</p>
+    <input type="text" id="alerts" placeholder="7709597174">
+    <label><input type="checkbox" id="guest"> Also send a confirmation to the guest</label>
+    <button onclick="saveNumbers()">Save</button> <span id="numSaved" class="ok"></span>
+  </div></div>
+
+  <div class="card step"><div class="num" id="n3">3</div><div style="flex:1">
+    <h2>Test</h2>
+    <p>Sends a sample booking message to the hotel alert numbers.</p>
+    <button class="green" id="testBtn" onclick="test()">Send test message</button> <span id="testMsg"></span>
+  </div></div>
+
+  <div class="card step"><div class="num" id="n4">4</div><div style="flex:1">
+    <h2>Connect to your bookings</h2><p class="muted">Needed so real bookings are sent automatically.</p><div id="dbState"></div>
+    <div id="dbForm">
+      <p class="muted">Vercel → backend project → Settings → Environment Variables → copy <b>MONGODB_URI</b></p>
+      <input type="text" id="mongo" placeholder="mongodb+srv://..." autocomplete="off">
+      <button onclick="saveDb()">Save</button>
+    </div>
+  </div></div>
+
+  <div class="card"><h2>Status</h2><div id="summary"></div><table id="recent"></table></div>
+</main>
+<script>
+let loaded=false;
+async function api(url,body){const r=await fetch(url,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});return r.json();}
+function esc(t){return String(t).replace(/[&<>]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));}
+async function refresh(){
+  const s=await api('/status');
+  if(!loaded){document.getElementById('alerts').value=s.alertNumbers.map(n=>n.replace(/^91/,'')).join(', ');document.getElementById('guest').checked=s.sendToGuest;loaded=true;}
+  const dbOk=s.db==='ok';
+  document.getElementById('n4').className='num'+(dbOk?' done':'');
+  document.getElementById('dbForm').style.display=dbOk?'none':'block';
+  document.getElementById('dbState').innerHTML=dbOk?'<p class="ok">✓ Connected to your bookings</p><button class="link" onclick="document.getElementById(\\'dbForm\\').style.display=\\'block\\'">Change</button>'
+    : s.db==='connecting'?'<p>Connecting…</p>' : s.db==='error'?'<p class="bad">'+esc(s.dbNote)+'</p>':'';
+  const wa=document.getElementById('waState');const waOk=s.whatsapp==='ready';
+  document.getElementById('n1').className='num'+(waOk?' done':'');
+  if(waOk) wa.innerHTML='<p class="ok">✓ Linked to +'+esc(s.linkedNumber)+'</p><button class="link" onclick="relink()">Link a different phone</button>';
+  else if(s.whatsapp==='qr') wa.innerHTML='<ol><li>On the phone that will <b>send</b> messages, open WhatsApp</li><li>Tap <b>Settings → Linked devices → Link a device</b></li><li>Point the phone at this code</li></ol><img class="qr" src="'+s.qr+'">';
+  else if(s.whatsapp==='error') wa.innerHTML='<p class="bad">'+esc(s.whatsappNote)+'</p><button class="link" onclick="relink()">Link a different phone</button>';
+  else wa.innerHTML='<p>'+(esc(s.whatsappNote)||'Starting WhatsApp… (about 20 seconds)')+'</p>';
+  document.getElementById('n2').className='num'+(s.alertNumbers.length||s.sendToGuest?' done':'');
+  document.getElementById('testBtn').disabled=!waOk;
+  const all=dbOk&&waOk;
+  document.getElementById('n3').className='num'+(s.sentCount?' done':'');
+  document.getElementById('summary').innerHTML=all?'<p class="ok">✓ Running. New bookings are checked every '+s.everySeconds+' seconds.</p><p class="muted">Keep this computer on and the black window open.</p>':(waOk&&!dbOk?'<p class="bad">WhatsApp is linked. Finish step 4 so real bookings are sent automatically.</p>':'<p class="bad">Not running yet: finish the steps above.</p>');
+  document.getElementById('recent').innerHTML=s.recent.map(r=>'<tr><td>'+new Date(r.at).toLocaleString()+'</td><td>+'+esc(r.to)+'</td><td>'+esc(r.what)+'</td><td>'+(r.ok?'<span class="ok">sent</span>':'<span class="bad">failed</span>')+'</td></tr>').join('');
+}
+async function saveDb(){const v=document.getElementById('mongo').value.trim();if(!v)return;document.getElementById('dbState').innerHTML='<p>Connecting…</p>';await api('/settings',{mongoUri:v});document.getElementById('mongo').value='';refresh();}
+async function saveNumbers(){await api('/settings',{alertNumbers:document.getElementById('alerts').value,sendToGuest:document.getElementById('guest').checked});document.getElementById('numSaved').textContent='Saved ✓';setTimeout(()=>document.getElementById('numSaved').textContent='',2500);refresh();}
+async function test(){const m=document.getElementById('testMsg');m.textContent='Sending…';m.className='';const r=await api('/test',{});m.textContent=r.message;m.className=r.ok?'ok':'bad';refresh();}
+async function relink(){if(!confirm('Unlink this phone and show a new QR code?'))return;await api('/relink',{});document.getElementById('waState').innerHTML='<p>Restarting… the QR code will appear in about 30 seconds.</p>';}
+refresh();setInterval(refresh,2500);
+</script></body></html>`;
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    let data = '';
+    req.on('data', (c) => {
+      data += c;
+      if (data.length > 20000) req.destroy();
+    });
+    req.on('end', () => {
+      try {
+        resolve(JSON.parse(data || '{}'));
+      } catch (e) {
+        resolve({});
+      }
+    });
+  });
+}
+
+function sampleBooking() {
+  const inDate = new Date(Date.now() + 7 * 86400000);
+  return {
+    _id: 'TEST00000000000000000000',
+    customerName: 'Test Guest',
+    customerPhone: '+91 00000 00000',
+    checkInDate: inDate,
+    checkOutDate: new Date(inDate.getTime() + 2 * 86400000),
+    adults: 2,
+    children: 0,
+    roomCategory: 'Suite',
+    roomType: 'AC',
+    selectedRooms: [{ roomNumber: '101' }],
+    totalAmount: 4000,
+    paymentMethod: 'cash',
+  };
+}
+
+function startSetupPage(getClient) {
+  const http = require('http');
+  const server = http.createServer(async (req, res) => {
+    const json = (obj) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(obj));
+    };
+    try {
+      if (req.method === 'GET' && req.url === '/') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(PAGE);
+      }
+      if (req.method === 'GET' && req.url === '/status') {
+        return json({ ...status, alertNumbers: config.alertNumbers, sendToGuest: config.sendToGuest, everySeconds: config.everySeconds });
+      }
+      if (req.method === 'POST' && req.url === '/settings') {
+        const body = await readBody(req);
+        const values = {};
+        if (typeof body.mongoUri === 'string' && body.mongoUri.trim()) values.MONGODB_URI = body.mongoUri.trim();
+        if (typeof body.alertNumbers === 'string') {
+          values.ALERT_NUMBERS = body.alertNumbers.split(',').map(toWhatsappNumber).filter(Boolean).join(',');
+        }
+        if (typeof body.sendToGuest === 'boolean') values.SEND_TO_GUEST = String(body.sendToGuest);
+        saveEnv(values);
+        reloadConfig();
+        if (values.MONGODB_URI) await connectDb();
+        return json({ ok: true });
+      }
+      if (req.method === 'POST' && req.url === '/test') {
+        const client = getClient();
+        if (!client || status.whatsapp !== 'ready') return json({ ok: false, message: 'Link WhatsApp first (step 1).' });
+        if (!config.alertNumbers.length) return json({ ok: false, message: 'Add a hotel alert number first (step 2).' });
+        const text = `🧪 *TEST MESSAGE* – this is how booking alerts will look\n\n${hotelAlert(sampleBooking())}`;
+        let sent = 0;
+        for (const n of config.alertNumbers) {
+          if (n === status.linkedNumber) {
+            remember({ to: n, ok: false, what: 'Test: cannot send to the linked phone itself' });
+            continue;
+          }
+          try {
+            if (await send(client, n, text)) {
+              sent += 1;
+              remember({ to: n, ok: true, what: 'Test message' });
+            }
+          } catch (e) {
+            remember({ to: n, ok: false, what: `Test: ${e.message}` });
+          }
+        }
+        return json(
+          sent
+            ? { ok: true, message: `Sent ✓ Check WhatsApp on ${config.alertNumbers.map((n) => '+' + n).join(', ')}` }
+            : { ok: false, message: 'Not sent. See the status list below (the alert number must be different from the linked phone).' }
+        );
+      }
+      if (req.method === 'POST' && req.url === '/relink') {
+        json({ ok: true });
+        try {
+          const client = getClient();
+          if (client) await client.logout().catch(() => {});
+        } catch (e) {
+          /* ignore */
+        }
+        fs.rmSync(path.join(__dirname, '.whatsapp-session'), { recursive: true, force: true });
+        setTimeout(() => process.exit(1), 500); // start script restarts with a new QR
+        return undefined;
+      }
+      res.writeHead(404);
+      return res.end('Not found');
+    } catch (e) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: false, message: e.message }));
+    }
+  });
+  server.on('error', (e) => {
+    if (e.code === 'EADDRINUSE') {
+      log(`The setup page port ${PORT} is busy – is the notifier already running? Close the other window first.`);
+      process.exit(0);
+    }
+    throw e;
+  });
+  server.listen(PORT, '127.0.0.1', () => {
+    const url = `http://localhost:${PORT}`;
+    log(`Setup page: ${url}`);
+    if (!process.argv.includes('--no-open')) {
+      const { exec } = require('child_process');
+      const cmd = process.platform === 'win32' ? `start "" ${url}` : process.platform === 'darwin' ? `open ${url}` : `xdg-open ${url}`;
+      exec(cmd, () => {});
+    }
+  });
+}
+
+// ---------------------------------------------------------------- start
+
 async function main() {
   log('Kedarling WhatsApp notifier starting…');
-  const { bookings } = await connectDb();
-  log('Connected to the bookings database.');
+  reloadConfig();
 
   if (PREVIEW) {
-    const latest = await bookings.find({}).sort({ createdAt: -1 }).limit(1).toArray();
+    if (!(await connectDb())) return log(status.dbNote || 'Add the database link first.');
+    const latest = await db.bookings.find({}).sort({ createdAt: -1 }).limit(1).toArray();
     if (!latest.length) return log('No bookings found.');
     console.log('\n----- Hotel alert -----\n' + hotelAlert(latest[0]));
     console.log('\n----- Guest message -----\n' + guestMessage(latest[0]) + '\n');
-    console.log(`Alert numbers: ${config.alertNumbers.join(', ') || '(none)'} | Send to guest: ${config.sendToGuest}`);
     process.exit(0);
   }
 
-  if (!config.alertNumbers.length && !config.sendToGuest) {
-    console.error('Nothing to send: set ALERT_NUMBERS and/or SEND_TO_GUEST=true in .env');
-    process.exit(1);
-  }
+  const client = startWhatsapp();
+  startSetupPage(() => client);
+  connectDb();
 
   const state = loadState();
   saveState(state);
-  const client = await startWhatsapp();
-  log(`WhatsApp ready. Checking for new bookings every ${config.everySeconds} seconds.`);
-  log(`Alerts go to: ${config.alertNumbers.join(', ') || '(none)'} | Guest confirmations: ${config.sendToGuest ? 'on' : 'off'}`);
 
   let busy = false;
-  const tick = async () => {
-    if (busy) return;
+  setInterval(async () => {
+    if (busy || status.whatsapp !== 'ready' || status.db !== 'ok' || !db.bookings) return;
     busy = true;
     try {
-      await processNewBookings(client, bookings, state);
+      await processNewBookings(client, db.bookings, state);
+      status.lastCheck = new Date().toISOString();
     } catch (e) {
       log('Check failed (will retry):', e.message);
     } finally {
       busy = false;
     }
-  };
-  await tick();
-  setInterval(tick, config.everySeconds * 1000);
+  }, config.everySeconds * 1000);
 }
 
 if (require.main === module) {
