@@ -310,7 +310,14 @@ function startWhatsapp() {
     userAgent: chromeUserAgent(chrome),
     authTimeoutMs: 120000,
     webVersionCache: { type: 'none' },
-    puppeteer: { executablePath: chrome, headless: true, args: ['--no-sandbox', '--disable-dev-shm-usage'] },
+    puppeteer: {
+      executablePath: chrome,
+      headless: true,
+      handleSIGINT: false,
+      handleSIGTERM: false,
+      handleSIGHUP: false,
+      args: ['--no-sandbox', '--disable-dev-shm-usage'],
+    },
   });
 
   client.on('qr', async (qr) => {
@@ -329,6 +336,7 @@ function startWhatsapp() {
     status.whatsappNote = 'WhatsApp login failed. Click "Link a different phone" and scan again.';
     log('WhatsApp login failed:', m);
   });
+  watchAcks(client);
   client.on('ready', () => {
     status.whatsapp = 'ready';
     status.whatsappNote = '';
@@ -341,6 +349,30 @@ function startWhatsapp() {
     process.exit(1); // the start script restarts us
   });
 
+  // Close WhatsApp cleanly when the window is closed or the script is stopped.
+  const stop = () => {
+    log('Stopping…');
+    const force = setTimeout(() => process.exit(0), 5000);
+    client
+      .destroy()
+      .catch(() => {})
+      .finally(() => {
+        clearTimeout(force);
+        process.exit(0);
+      });
+  };
+  process.once('SIGTERM', stop);
+  process.once('SIGINT', stop);
+  process.once('SIGHUP', stop);
+
+  // If WhatsApp is linked but never finishes loading, restart and try again.
+  setTimeout(() => {
+    if (status.whatsapp === 'starting') {
+      log('WhatsApp did not finish loading in 4 minutes – restarting…');
+      stop();
+    }
+  }, 4 * 60 * 1000);
+
   client.initialize().catch((e) => {
     status.whatsapp = 'error';
     status.whatsappNote = `WhatsApp could not start: ${e.message}`;
@@ -350,6 +382,41 @@ function startWhatsapp() {
   return client;
 }
 
+// WhatsApp tick status: 0 = waiting (clock), 1 = sent (one tick), 2 = delivered, 3 = read, -1 = error
+const ACK_TEXT = { '-1': 'error', 0: 'waiting (clock)', 1: 'sent ✓', 2: 'delivered ✓✓', 3: 'read ✓✓', 4: 'played' };
+const ackWaiters = new Map();
+
+function watchAcks(client) {
+  client.on('message_ack', (msg, ack) => {
+    const id = msg && msg.id && msg.id._serialized;
+    const waiter = id && ackWaiters.get(id);
+    if (waiter && ack >= 1) {
+      ackWaiters.delete(id);
+      waiter(ack);
+    }
+  });
+}
+
+function waitForAck(client, msg, ms) {
+  return new Promise((resolve) => {
+    const id = msg.id._serialized;
+    if (msg.ack >= 1) return resolve(msg.ack);
+    const timer = setTimeout(async () => {
+      ackWaiters.delete(id);
+      try {
+        const fresh = await client.getMessageById(id);
+        resolve(fresh ? fresh.ack : msg.ack);
+      } catch (e) {
+        resolve(msg.ack);
+      }
+    }, ms);
+    ackWaiters.set(id, (ack) => {
+      clearTimeout(timer);
+      resolve(ack);
+    });
+  });
+}
+
 async function send(client, number, text) {
   const id = await client.getNumberId(number);
   if (!id) {
@@ -357,10 +424,16 @@ async function send(client, number, text) {
     remember({ to: number, ok: false, what: 'not on WhatsApp' });
     return false;
   }
-  await client.sendMessage(id._serialized, text);
-  log(`  ✓ sent to ${number}`);
-  status.sentCount += 1;
-  return true;
+  const msg = await client.sendMessage(id._serialized, text, { sendSeen: false });
+  const ack = await waitForAck(client, msg, 30000);
+  if (ack >= 1) {
+    log(`  ✓ ${ACK_TEXT[ack] || 'sent'} to ${number}`);
+    status.sentCount += 1;
+    return true;
+  }
+  log(`  ✗ message to ${number} is stuck: ${ACK_TEXT[ack] || ack}`);
+  remember({ to: number, ok: false, what: `stuck in WhatsApp: ${ACK_TEXT[ack] || ack}` });
+  return false;
 }
 
 // ---------------------------------------------------------------- main loop
@@ -585,6 +658,33 @@ function startSetupPage(getClient) {
             ? { ok: true, message: `Sent ✓ Check WhatsApp on ${config.alertNumbers.map((n) => '+' + n).join(', ')}` }
             : { ok: false, message: 'Not sent. See the status list below (the alert number must be different from the linked phone).' }
         );
+      }
+      if (req.method === 'GET' && req.url === '/debug') {
+        const client = getClient();
+        if (!client || status.whatsapp !== 'ready') return json({ ok: false, message: 'WhatsApp not ready' });
+        const numbers = [...new Set([...config.alertNumbers, ...status.recent.map((r) => r.to)])];
+        const out = {};
+        for (const n of numbers) {
+          try {
+            const id = await client.getNumberId(n);
+            if (!id) {
+              out[n] = 'not on WhatsApp';
+              continue;
+            }
+            const chat = await client.getChatById(id._serialized);
+            const msgs = await chat.fetchMessages({ limit: 4 });
+            out[n] = msgs.map((m) => ({
+              fromMe: m.fromMe,
+              ack: m.ack,
+              status: ACK_TEXT[m.ack],
+              time: new Date(m.timestamp * 1000).toISOString(),
+              text: (m.body || '').slice(0, 40),
+            }));
+          } catch (e) {
+            out[n] = `error: ${e.message}`;
+          }
+        }
+        return json({ ok: true, linked: status.linkedNumber, version: client.info && client.info.platform, chats: out });
       }
       if (req.method === 'POST' && req.url === '/relink') {
         json({ ok: true });
