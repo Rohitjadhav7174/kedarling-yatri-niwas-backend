@@ -245,7 +245,7 @@ async function connectDb() {
   } catch (e) {
     status.db = 'error';
     status.dbNote = /auth/i.test(e.message)
-      ? 'The database link has a wrong username or password. Please copy it again from Vercel.'
+      ? 'The username or password in the link is wrong. Use the real password of the database user from MongoDB Atlas (Database Access).'
       : /ENOTFOUND|Invalid scheme|URI|parse/i.test(e.message)
       ? 'This database link does not look right. Please copy the whole MONGODB_URI value again from Vercel.'
       : /timed out|Server selection/i.test(e.message)
