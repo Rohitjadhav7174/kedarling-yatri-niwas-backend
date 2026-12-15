@@ -185,6 +185,32 @@ function remember(entry) {
 
 let db = { client: null, bookings: null };
 
+// The link may not name the database, so look for the one that holds the website's bookings.
+async function findBookingsCollection(client) {
+  const named = client.db(); // database named in the link (or "test")
+  const candidates = [named.databaseName];
+  try {
+    const { databases } = await client.db('admin').admin().listDatabases({ nameOnly: true });
+    databases
+      .map((d) => d.name)
+      .filter((n) => !['admin', 'local', 'config'].includes(n) && !candidates.includes(n))
+      .forEach((n) => candidates.push(n));
+  } catch (e) {
+    /* user may not be allowed to list databases – just use the named one */
+  }
+  for (const name of candidates) {
+    const col = client.db(name).collection('bookings');
+    const sample = await col.findOne({ customerName: { $exists: true } }, { projection: { _id: 1 } }).catch(() => null);
+    if (sample) {
+      col.dbName = name;
+      return col;
+    }
+  }
+  const fallback = named.collection('bookings');
+  fallback.dbName = named.databaseName;
+  return fallback;
+}
+
 async function connectDb() {
   reloadConfig();
   if (db.client) {
@@ -200,16 +226,21 @@ async function connectDb() {
     status.dbNote = '';
     return false;
   }
+  if (/<[^>]*>/.test(config.mongoUri)) {
+    status.db = 'error';
+    status.dbNote = 'The link still has <db_password> in it. Replace it (including the < >) with the password of the database user.';
+    return false;
+  }
   status.db = 'connecting';
   status.dbNote = '';
   try {
     const client = new MongoClient(config.mongoUri, { serverSelectionTimeoutMS: 15000 });
     await client.connect();
-    const bookings = client.db().collection('bookings');
-    await bookings.estimatedDocumentCount();
+    const bookings = await findBookingsCollection(client);
     db = { client, bookings };
     status.db = 'ok';
-    log('Connected to the bookings database.');
+    status.dbNote = `Database: ${bookings.dbName}`;
+    log(`Connected to the bookings database (${bookings.dbName}).`);
     return true;
   } catch (e) {
     status.db = 'error';
@@ -444,7 +475,7 @@ async function refresh(){
   const dbOk=s.db==='ok';
   document.getElementById('n4').className='num'+(dbOk?' done':'');
   document.getElementById('dbForm').style.display=dbOk?'none':'block';
-  document.getElementById('dbState').innerHTML=dbOk?'<p class="ok">✓ Connected to your bookings</p><button class="link" onclick="document.getElementById(\\'dbForm\\').style.display=\\'block\\'">Change</button>'
+  document.getElementById('dbState').innerHTML=dbOk?'<p class="ok">✓ Connected to your bookings</p><p class="muted">'+esc(s.dbNote)+'</p><button class="link" onclick="document.getElementById(\\'dbForm\\').style.display=\\'block\\'">Change</button>'
     : s.db==='connecting'?'<p>Connecting…</p>' : s.db==='error'?'<p class="bad">'+esc(s.dbNote)+'</p>':'';
   const wa=document.getElementById('waState');const waOk=s.whatsapp==='ready';
   document.getElementById('n1').className='num'+(waOk?' done':'');
