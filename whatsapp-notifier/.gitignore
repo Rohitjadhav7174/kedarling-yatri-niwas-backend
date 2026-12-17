@@ -1,5 +1,6 @@
 node_modules/
 .env
+.whatsapp-login/
 .whatsapp-session/
 .wwebjs_cache/
 sent-bookings.json

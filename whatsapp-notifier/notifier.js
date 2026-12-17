@@ -256,183 +256,123 @@ async function connectDb() {
   }
 }
 
-// ---------------------------------------------------------------- whatsapp
+// ---------------------------------------------------------------- whatsapp (Baileys – no browser needed)
 
-function findChrome() {
-  if (process.env.CHROME_PATH && fs.existsSync(process.env.CHROME_PATH)) return process.env.CHROME_PATH;
-  const candidates = [
-    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-    `${process.env.LOCALAPPDATA || ''}\\Google\\Chrome\\Application\\chrome.exe`,
-    '/usr/bin/google-chrome',
-    '/usr/bin/chromium-browser',
-    '/usr/bin/chromium',
-  ];
-  return candidates.find((p) => p && fs.existsSync(p));
-}
+const AUTH_DIR = path.join(__dirname, '.whatsapp-login');
+// Message status from WhatsApp: 0 error, 1 waiting (clock), 2 sent ✓, 3 delivered ✓✓, 4 read, 5 played
+const STATUS_TEXT = { 0: 'error', 1: 'waiting (clock)', 2: 'sent ✓', 3: 'delivered ✓✓', 4: 'read ✓✓', 5: 'played' };
 
-// WhatsApp Web refuses old browsers, so report the real (modern) Chrome version.
-function chromeUserAgent(chrome) {
-  if (process.env.USER_AGENT) return process.env.USER_AGENT;
-  let major = '131';
-  try {
-    if (process.platform !== 'win32') {
-      const out = require('child_process').execFileSync(chrome, ['--version'], { timeout: 10000 }).toString();
-      const m = out.match(/(\d+)\.\d+\.\d+/);
-      if (m) major = m[1];
-    }
-  } catch (e) {
-    /* keep default */
-  }
-  const os =
-    process.platform === 'win32'
-      ? 'Windows NT 10.0; Win64; x64'
-      : process.platform === 'darwin'
-      ? 'Macintosh; Intel Mac OS X 10_15_7'
-      : 'X11; Linux x86_64';
-  return `Mozilla/5.0 (${os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
-}
+const wa = {
+  sock: null,
+  ready: false,
+  waiters: new Map(), // message id -> resolve(status)
+};
 
-function startWhatsapp() {
-  const { Client, LocalAuth } = require('whatsapp-web.js');
+async function startWhatsapp() {
+  const baileys = await import('@whiskeysockets/baileys');
+  const makeWASocket = baileys.default;
+  const { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, Browsers } = baileys;
   const QRCode = require('qrcode');
-  const chrome = findChrome();
-  if (!chrome) {
-    status.whatsapp = 'error';
-    status.whatsappNote = 'Google Chrome is not installed on this computer. Please install Chrome and start again.';
-    log(status.whatsappNote);
-    return null;
+  const logger = require('pino')({ level: 'silent' });
+
+  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+  let version;
+  try {
+    ({ version } = await fetchLatestBaileysVersion());
+  } catch (e) {
+    version = undefined; // use the built-in version
   }
 
-  const client = new Client({
-    authStrategy: new LocalAuth({ dataPath: path.join(__dirname, '.whatsapp-session') }),
-    userAgent: chromeUserAgent(chrome),
-    authTimeoutMs: 120000,
-    webVersionCache: { type: 'none' },
-    puppeteer: {
-      executablePath: chrome,
-      headless: true,
-      handleSIGINT: false,
-      handleSIGTERM: false,
-      handleSIGHUP: false,
-      args: ['--no-sandbox', '--disable-dev-shm-usage'],
-    },
+  const sock = makeWASocket({
+    auth: state,
+    version,
+    logger,
+    browser: Browsers.macOS('Kedarling Bookings'),
+    markOnlineOnConnect: false,
+    syncFullHistory: false,
   });
+  wa.sock = sock;
 
-  client.on('qr', async (qr) => {
-    status.whatsapp = 'qr';
-    status.qr = await QRCode.toDataURL(qr, { width: 360, margin: 1 });
-    log('Waiting for QR code scan (see the setup page).');
-  });
-  client.on('authenticated', () => {
-    status.whatsapp = 'starting';
-    status.whatsappNote = 'Linked! Loading your chats…';
-    status.qr = null;
-    log('WhatsApp linked.');
-  });
-  client.on('auth_failure', (m) => {
-    status.whatsapp = 'error';
-    status.whatsappNote = 'WhatsApp login failed. Click "Link a different phone" and scan again.';
-    log('WhatsApp login failed:', m);
-  });
-  watchAcks(client);
-  client.on('ready', () => {
-    status.whatsapp = 'ready';
-    status.whatsappNote = '';
-    status.qr = null;
-    status.linkedNumber = client.info && client.info.wid ? client.info.wid.user : '';
-    log(`WhatsApp ready (${status.linkedNumber}).`);
-  });
-  client.on('disconnected', (reason) => {
-    log('WhatsApp disconnected:', reason, '– restarting…');
-    process.exit(1); // the start script restarts us
-  });
+  sock.ev.on('creds.update', saveCreds);
 
-  // Close WhatsApp cleanly when the window is closed or the script is stopped.
-  const stop = () => {
-    log('Stopping…');
-    const force = setTimeout(() => process.exit(0), 5000);
-    client
-      .destroy()
-      .catch(() => {})
-      .finally(() => {
-        clearTimeout(force);
-        process.exit(0);
-      });
-  };
-  process.once('SIGTERM', stop);
-  process.once('SIGINT', stop);
-  process.once('SIGHUP', stop);
-
-  // If WhatsApp is linked but never finishes loading, restart and try again.
-  setTimeout(() => {
-    if (status.whatsapp === 'starting') {
-      log('WhatsApp did not finish loading in 4 minutes – restarting…');
-      stop();
+  sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
+    if (qr) {
+      status.whatsapp = 'qr';
+      status.qr = await QRCode.toDataURL(qr, { width: 360, margin: 1 });
+      log('Waiting for QR code scan (see the setup page).');
     }
-  }, 4 * 60 * 1000);
-
-  client.initialize().catch((e) => {
-    status.whatsapp = 'error';
-    status.whatsappNote = `WhatsApp could not start: ${e.message}`;
-    log(status.whatsappNote);
-    setTimeout(() => process.exit(1), 5000); // restart and try again
-  });
-  return client;
-}
-
-// WhatsApp tick status: 0 = waiting (clock), 1 = sent (one tick), 2 = delivered, 3 = read, -1 = error
-const ACK_TEXT = { '-1': 'error', 0: 'waiting (clock)', 1: 'sent ✓', 2: 'delivered ✓✓', 3: 'read ✓✓', 4: 'played' };
-const ackWaiters = new Map();
-
-function watchAcks(client) {
-  client.on('message_ack', (msg, ack) => {
-    const id = msg && msg.id && msg.id._serialized;
-    const waiter = id && ackWaiters.get(id);
-    if (waiter && ack >= 1) {
-      ackWaiters.delete(id);
-      waiter(ack);
+    if (connection === 'open') {
+      wa.ready = true;
+      status.whatsapp = 'ready';
+      status.whatsappNote = '';
+      status.qr = null;
+      status.linkedNumber = String((sock.user && sock.user.id) || '').split(':')[0].split('@')[0];
+      log(`WhatsApp ready (${status.linkedNumber}).`);
     }
-  });
-}
-
-function waitForAck(client, msg, ms) {
-  return new Promise((resolve) => {
-    const id = msg.id._serialized;
-    if (msg.ack >= 1) return resolve(msg.ack);
-    const timer = setTimeout(async () => {
-      ackWaiters.delete(id);
-      try {
-        const fresh = await client.getMessageById(id);
-        resolve(fresh ? fresh.ack : msg.ack);
-      } catch (e) {
-        resolve(msg.ack);
+    if (connection === 'close') {
+      wa.ready = false;
+      const code = lastDisconnect && lastDisconnect.error && lastDisconnect.error.output
+        ? lastDisconnect.error.output.statusCode
+        : undefined;
+      if (code === DisconnectReason.loggedOut) {
+        log('WhatsApp was logged out from the phone – showing a new QR code…');
+        status.whatsapp = 'starting';
+        status.whatsappNote = 'The phone was unlinked. Preparing a new QR code…';
+        fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+      } else {
+        status.whatsapp = 'starting';
+        status.whatsappNote = code === DisconnectReason.restartRequired ? 'Linked! Connecting…' : 'Reconnecting…';
+        log(`WhatsApp connection closed (${code || 'unknown'}) – reconnecting…`);
       }
+      setTimeout(() => startWhatsapp().catch((e) => log('WhatsApp restart failed:', e.message)), 3000);
+    }
+  });
+
+  // Tick updates for messages we sent
+  sock.ev.on('messages.update', (updates) => {
+    for (const { key, update } of updates) {
+      const waiter = key && key.fromMe && wa.waiters.get(key.id);
+      if (waiter && typeof update.status === 'number' && (update.status >= 2 || update.status === 0)) {
+        wa.waiters.delete(key.id);
+        waiter(update.status);
+      }
+    }
+  });
+
+  return wa;
+}
+
+function waitForStatus(id, initial, ms) {
+  if (initial >= 2) return Promise.resolve(initial);
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      wa.waiters.delete(id);
+      resolve(initial);
     }, ms);
-    ackWaiters.set(id, (ack) => {
+    wa.waiters.set(id, (st) => {
       clearTimeout(timer);
-      resolve(ack);
+      resolve(st);
     });
   });
 }
 
-async function send(client, number, text) {
-  const id = await client.getNumberId(number);
-  if (!id) {
+async function send(_client, number, text) {
+  if (!wa.ready || !wa.sock) throw new Error('WhatsApp is not connected');
+  const [found] = (await wa.sock.onWhatsApp(number)) || [];
+  if (!found || !found.exists) {
     log(`  ✗ ${number} is not on WhatsApp`);
     remember({ to: number, ok: false, what: 'not on WhatsApp' });
     return false;
   }
-  const msg = await client.sendMessage(id._serialized, text, { sendSeen: false });
-  const ack = await waitForAck(client, msg, 30000);
-  if (ack >= 1) {
-    log(`  ✓ ${ACK_TEXT[ack] || 'sent'} to ${number}`);
+  const sent = await wa.sock.sendMessage(found.jid, { text });
+  const st = await waitForStatus(sent.key.id, sent.status || 1, 30000);
+  if (st >= 2) {
+    log(`  ✓ ${STATUS_TEXT[st] || 'sent'} to ${number}`);
     status.sentCount += 1;
     return true;
   }
-  log(`  ✗ message to ${number} is stuck: ${ACK_TEXT[ack] || ack}`);
-  remember({ to: number, ok: false, what: `stuck in WhatsApp: ${ACK_TEXT[ack] || ack}` });
+  log(`  ✗ message to ${number} not confirmed by WhatsApp: ${STATUS_TEXT[st] || st}`);
+  remember({ to: number, ok: false, what: `not confirmed by WhatsApp: ${STATUS_TEXT[st] || st}` });
   return false;
 }
 
@@ -635,8 +575,8 @@ function startSetupPage(getClient) {
         return json({ ok: true });
       }
       if (req.method === 'POST' && req.url === '/test') {
-        const client = getClient();
-        if (!client || status.whatsapp !== 'ready') return json({ ok: false, message: 'Link WhatsApp first (step 1).' });
+        const client = wa;
+        if (!wa.ready) return json({ ok: false, message: 'Link WhatsApp first (step 1).' });
         if (!config.alertNumbers.length) return json({ ok: false, message: 'Add the admin number first (step 2).' });
         const text = `🧪 *TEST MESSAGE* – this is how booking alerts will look\n\n${hotelAlert(sampleBooking())}`;
         let sent = 0;
@@ -660,42 +600,14 @@ function startSetupPage(getClient) {
             : { ok: false, message: 'Not sent. See the status list below (the alert number must be different from the linked phone).' }
         );
       }
-      if (req.method === 'GET' && req.url === '/debug') {
-        const client = getClient();
-        if (!client || status.whatsapp !== 'ready') return json({ ok: false, message: 'WhatsApp not ready' });
-        const numbers = [...new Set([...config.alertNumbers, ...status.recent.map((r) => r.to)])];
-        const out = {};
-        for (const n of numbers) {
-          try {
-            const id = await client.getNumberId(n);
-            if (!id) {
-              out[n] = 'not on WhatsApp';
-              continue;
-            }
-            const chat = await client.getChatById(id._serialized);
-            const msgs = await chat.fetchMessages({ limit: 4 });
-            out[n] = msgs.map((m) => ({
-              fromMe: m.fromMe,
-              ack: m.ack,
-              status: ACK_TEXT[m.ack],
-              time: new Date(m.timestamp * 1000).toISOString(),
-              text: (m.body || '').slice(0, 40),
-            }));
-          } catch (e) {
-            out[n] = `error: ${e.message}`;
-          }
-        }
-        return json({ ok: true, linked: status.linkedNumber, version: client.info && client.info.platform, chats: out });
-      }
       if (req.method === 'POST' && req.url === '/relink') {
         json({ ok: true });
         try {
-          const client = getClient();
-          if (client) await client.logout().catch(() => {});
+          if (wa.sock) await wa.sock.logout();
         } catch (e) {
           /* ignore */
         }
-        fs.rmSync(path.join(__dirname, '.whatsapp-session'), { recursive: true, force: true });
+        fs.rmSync(AUTH_DIR, { recursive: true, force: true });
         setTimeout(() => process.exit(1), 500); // start script restarts with a new QR
         return undefined;
       }
@@ -739,16 +651,21 @@ async function main() {
     process.exit(0);
   }
 
-  const client = startWhatsapp();
-  startSetupPage(() => client);
+  startSetupPage(() => wa);
+  startWhatsapp().catch((e) => {
+    status.whatsapp = 'error';
+    status.whatsappNote = `WhatsApp could not start: ${e.message}`;
+    log(status.whatsappNote);
+  });
   connectDb();
+  const client = wa;
 
   const state = loadState();
   saveState(state);
 
   let busy = false;
   setInterval(async () => {
-    if (busy || status.whatsapp !== 'ready' || status.db !== 'ok' || !db.bookings) return;
+    if (busy || !wa.ready || status.db !== 'ok' || !db.bookings) return;
     busy = true;
     try {
       await processNewBookings(client, db.bookings, state);
@@ -768,4 +685,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { hotelAlert, guestMessage, toWhatsappNumber, details, processNewBookings, startWhatsapp };
+module.exports = { hotelAlert, guestMessage, toWhatsappNumber, details, processNewBookings };

@@ -21,4 +21,4 @@ Leave the black window open and the computer on. To stop, close the black window
 > Use a **spare WhatsApp number** for sending. WhatsApp does not officially allow
 > automated tools, so a number can get banned.
 
-Needs [Node.js](https://nodejs.org) (LTS) and Google Chrome on the computer.
+Needs [Node.js](https://nodejs.org) (version 20 or newer) on the computer.
