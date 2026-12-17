@@ -515,15 +515,16 @@ const PAGE = `<!doctype html>
 
   <div class="card step"><div class="num" id="n2">2</div><div style="flex:1">
     <h2>Who gets the messages</h2>
-    <p>Hotel alert numbers (comma separated):</p>
-    <input type="text" id="alerts" placeholder="7709597174">
-    <label><input type="checkbox" id="guest"> Also send a confirmation to the guest</label>
+    <p><b>1. Admin</b> – gets every new booking, always. (For more than one admin, separate with commas.)</p>
+    <input type="text" id="alerts" placeholder="Admin mobile number, e.g. 9579072425">
+    <p style="margin-top:14px"><b>2. Customer</b> – gets a booking confirmation on the mobile number they entered while booking.</p>
+    <label><input type="checkbox" id="guest"> Send confirmation to the customer</label>
     <button onclick="saveNumbers()">Save</button> <span id="numSaved" class="ok"></span>
   </div></div>
 
   <div class="card step"><div class="num" id="n3">3</div><div style="flex:1">
     <h2>Test</h2>
-    <p>Sends a sample booking message to the hotel alert numbers.</p>
+    <p>Sends a sample booking message to the admin number.</p>
     <button class="green" id="testBtn" onclick="test()">Send test message</button> <span id="testMsg"></span>
   </div></div>
 
@@ -636,7 +637,7 @@ function startSetupPage(getClient) {
       if (req.method === 'POST' && req.url === '/test') {
         const client = getClient();
         if (!client || status.whatsapp !== 'ready') return json({ ok: false, message: 'Link WhatsApp first (step 1).' });
-        if (!config.alertNumbers.length) return json({ ok: false, message: 'Add a hotel alert number first (step 2).' });
+        if (!config.alertNumbers.length) return json({ ok: false, message: 'Add the admin number first (step 2).' });
         const text = `🧪 *TEST MESSAGE* – this is how booking alerts will look\n\n${hotelAlert(sampleBooking())}`;
         let sent = 0;
         for (const n of config.alertNumbers) {
