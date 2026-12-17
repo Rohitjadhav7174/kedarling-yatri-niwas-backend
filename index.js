@@ -140,8 +140,6 @@ const bookingSchema = new mongoose.Schema({
   }],
   checkInDate: { type: Date, required: true },
   checkOutDate: { type: Date, required: true },
-  adults: { type: Number, min: 1 },
-  children: { type: Number, min: 0, default: 0 },
   arrivalTime: { type: Date },
   totalAmount: { type: Number, required: true },
   paymentStatus: { type: String, enum: ['Pending', 'Completed'], default: 'Pending' },
@@ -161,14 +159,12 @@ async function sendBookingEmails(booking) {
     const formatDate = (date) => date.toLocaleDateString('en-US', {
       year: 'numeric',
       month: 'long',
-      day: 'numeric',
-      timeZone: 'Asia/Kolkata'
+      day: 'numeric'
     });
 
     const formatTime = (time) => time.toLocaleTimeString('en-US', {
       hour: '2-digit',
-      minute: '2-digit',
-      timeZone: 'Asia/Kolkata'
+      minute: '2-digit'
     });
 
     // Calculate nights
@@ -362,88 +358,6 @@ async function sendBookingEmails(booking) {
   }
 }
 
-// ---- WhatsApp booking alerts via CallMeBot (free; sends only to numbers that activated it) ----
-// Set WHATSAPP_ALERTS in Vercel as "phone:apikey" pairs separated by commas, e.g.
-//   WHATSAPP_ALERTS=917709597174:1234567,919960973828:7654321
-// Leave it empty to turn alerts off.
-const https = require('https');
-
-function getWhatsappRecipients() {
-  return (process.env.WHATSAPP_ALERTS || '')
-    .split(',')
-    .map(pair => pair.trim())
-    .filter(Boolean)
-    .map(pair => {
-      const [phone, apikey] = pair.split(':').map(x => (x || '').trim());
-      return { phone: phone.replace(/[^\d]/g, ''), apikey };
-    })
-    .filter(r => r.phone && r.apikey);
-}
-
-function callMeBot({ phone, apikey }, text) {
-  const url = `https://api.callmebot.com/whatsapp.php?phone=%2B${phone}&text=${encodeURIComponent(text)}&apikey=${encodeURIComponent(apikey)}`;
-  return new Promise(resolve => {
-    const req = https.get(url, res => {
-      let body = '';
-      res.on('data', chunk => { body += chunk; });
-      res.on('end', () => {
-        const ok = res.statusCode >= 200 && res.statusCode < 300 && !/error|invalid|not\s+activated|blocked|paused/i.test(body);
-        if (!ok) console.error(`WhatsApp alert to ${phone} failed (${res.statusCode}): ${body.slice(0, 200)}`);
-        resolve(ok);
-      });
-    });
-    req.setTimeout(8000, () => { req.destroy(new Error('timeout')); });
-    req.on('error', err => {
-      console.error(`WhatsApp alert to ${phone} failed: ${err.message}`);
-      resolve(false);
-    });
-  });
-}
-
-function bookingAlertText(booking) {
-  const fmt = date => new Date(date).toLocaleDateString('en-IN', {
-    weekday: 'short', day: 'numeric', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata'
-  });
-  const nights = Math.round((booking.checkOutDate - booking.checkInDate) / (1000 * 60 * 60 * 24));
-  const ref = `KYN-${booking._id.toString().slice(-6).toUpperCase()}`;
-  const guests = [
-    booking.adults ? `${booking.adults} adult${booking.adults > 1 ? 's' : ''}` : null,
-    booking.children ? `${booking.children} child${booking.children > 1 ? 'ren' : ''}` : null
-  ].filter(Boolean).join(', ');
-  const payment = booking.paymentMethod === 'online' ? 'UPI (check payment screenshot in email)' : 'Pay at hotel';
-  const arrival = booking.arrivalTime
-    ? new Date(booking.arrivalTime).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Kolkata' })
-    : null;
-  return [
-    '*New booking - Kedarling Yatri Nivas*',
-    '',
-    `*Booking ID:* ${ref}`,
-    `*Name:* ${booking.customerName}`,
-    `*Mobile:* ${booking.customerPhone}`,
-    `*Check-in:* ${fmt(booking.checkInDate)}`,
-    `*Check-out:* ${fmt(booking.checkOutDate)} (${nights} night${nights > 1 ? 's' : ''})`,
-    guests ? `*Guests:* ${guests}` : null,
-    `*Rooms:* ${booking.roomCategory} ${booking.roomType} - ${booking.selectedRooms.map(r => r.roomNumber).join(', ')}`,
-    `*Total:* Rs ${Number(booking.totalAmount).toLocaleString('en-IN')}`,
-    `*Payment:* ${payment}`,
-    arrival ? `*Arrival:* ${arrival}` : null,
-    booking.specialRequests ? `*Requests:* ${booking.specialRequests}` : null
-  ].filter(line => line !== null).join('\n');
-}
-
-async function sendWhatsappAlerts(booking) {
-  const recipients = getWhatsappRecipients();
-  if (!recipients.length) return false;
-  try {
-    const text = bookingAlertText(booking);
-    const results = await Promise.all(recipients.map(r => callMeBot(r, text)));
-    return results.some(Boolean);
-  } catch (error) {
-    console.error('WhatsApp alert error:', error.message);
-    return false;
-  }
-}
-
 // Initialize rooms with Suite and Standard categories
 async function initializeRooms() {
   try {
@@ -566,97 +480,36 @@ app.get('/api/rooms/available', async (req, res) => {
 });
 
 // Create booking
-// Calendar date (YYYY-MM-DD) of a moment in India time.
-const toIstYmd = (date) => new Date(date.getTime() + 330 * 60000).toISOString().slice(0, 10);
-
-class BookingRequestError extends Error {
-  constructor(status, message) {
-    super(message);
-    this.status = status;
-  }
-}
-
 app.post('/api/bookings', upload.single('paymentProof'), async (req, res) => {
   const session = await mongoose.startSession();
   session.startTransaction();
 
   try {
     const formData = req.body;
-    let selectedRooms;
-    try {
-      selectedRooms = JSON.parse(formData.selectedRooms || '[]');
-    } catch (e) {
-      throw new BookingRequestError(400, 'Invalid room selection');
-    }
-    if (!Array.isArray(selectedRooms) || selectedRooms.length === 0) {
-      throw new BookingRequestError(400, 'Please select at least one room');
-    }
-    if (!formData.customerName || !formData.customerName.trim()) {
-      throw new BookingRequestError(400, 'Guest name is required');
-    }
-    if (!formData.customerPhone || formData.customerPhone.replace(/\D/g, '').length < 10) {
-      throw new BookingRequestError(400, 'A valid phone number is required');
-    }
-    if (!['online', 'cash'].includes(formData.paymentMethod)) {
-      throw new BookingRequestError(400, 'Invalid payment method');
-    }
+    const selectedRooms = JSON.parse(formData.selectedRooms);
 
-    const checkInDate = new Date(formData.checkInDate);
-    const checkOutDate = new Date(formData.checkOutDate);
-    if (Number.isNaN(checkInDate.getTime()) || Number.isNaN(checkOutDate.getTime())) {
-      throw new BookingRequestError(400, 'Invalid check-in or check-out date');
-    }
-    const nights = Math.round((checkOutDate - checkInDate) / (1000 * 60 * 60 * 24));
-    if (nights < 1) {
-      throw new BookingRequestError(400, 'Check-out must be after check-in');
-    }
-    if (toIstYmd(checkInDate) < toIstYmd(new Date())) {
-      throw new BookingRequestError(400, 'Check-in date cannot be in the past');
-    }
+    // Calculate total amount
+    const nights = Math.ceil((new Date(formData.checkOutDate) - new Date(formData.checkInDate)) / (1000 * 60 * 60 * 24));
+    const totalAmount = selectedRooms.reduce((sum, room) => sum + (room.price * nights), 0);
 
-    // Use the rooms and prices stored on the server, not the ones sent by the browser.
-    const roomNumbers = [...new Set(selectedRooms.map(r => String(r.roomNumber)))];
-    const rooms = await Room.find({ roomNumber: { $in: roomNumbers } }).session(session);
-    if (rooms.length !== roomNumbers.length) {
-      throw new BookingRequestError(400, 'One or more selected rooms do not exist');
-    }
-
-    // Make sure nobody has booked these rooms for overlapping dates in the meantime.
-    const conflicts = await Booking.find({
-      checkInDate: { $lt: checkOutDate },
-      checkOutDate: { $gt: checkInDate },
-      bookingStatus: { $ne: 'Cancelled' },
-      'selectedRooms.roomNumber': { $in: roomNumbers }
-    }).session(session);
-    if (conflicts.length > 0) {
-      const taken = new Set(conflicts.flatMap(b => b.selectedRooms.map(r => r.roomNumber)));
-      const takenList = roomNumbers.filter(n => taken.has(n)).join(', ');
-      throw new BookingRequestError(409, `Room ${takenList} is no longer available for these dates. Please choose again.`);
-    }
-
-    const bookedRooms = rooms.map(room => ({ roomNumber: room.roomNumber, price: room.price }));
-    const totalAmount = bookedRooms.reduce((sum, room) => sum + (room.price * nights), 0);
-    const firstRoom = rooms.find(r => r.roomNumber === roomNumbers[0]) || rooms[0];
-
-    const adults = parseInt(formData.adults, 10);
-    const children = parseInt(formData.children, 10);
+    // Get room category from the first selected room
+    const firstRoom = await Room.findOne({ roomNumber: selectedRooms[0].roomNumber });
+    const roomCategory = firstRoom ? firstRoom.roomCategory : 'Standard';
 
     const booking = new Booking({
-      customerName: formData.customerName.trim(),
+      customerName: formData.customerName,
       customerPhone: formData.customerPhone,
       customerEmail: formData.customerEmail || undefined,
       customerAddress: formData.customerAddress || undefined,
-      roomCategory: firstRoom.roomCategory,
-      roomType: firstRoom.type,
-      selectedRooms: bookedRooms,
-      checkInDate,
-      checkOutDate,
-      adults: adults > 0 ? adults : undefined,
-      children: children >= 0 ? children : undefined,
+      roomCategory: roomCategory,
+      roomType: formData.roomType,
+      selectedRooms,
+      checkInDate: new Date(formData.checkInDate),
+      checkOutDate: new Date(formData.checkOutDate),
       arrivalTime: formData.arrivalTime ? new Date(formData.arrivalTime) : undefined,
       totalAmount,
       paymentMethod: formData.paymentMethod,
-      paymentStatus: 'Pending',
+      paymentStatus: formData.paymentMethod === 'cash' ? 'Pending' : 'Pending',
       paymentProof: req.file
         ? `data:${req.file.mimetype};base64,${req.file.buffer.toString('base64')}`
         : undefined,
@@ -667,33 +520,28 @@ app.post('/api/bookings', upload.single('paymentProof'), async (req, res) => {
 
     // Mark rooms as unavailable
     await Room.updateMany(
-      { roomNumber: { $in: roomNumbers } },
+      { roomNumber: { $in: selectedRooms.map(r => r.roomNumber) } },
       { $set: { isAvailable: false } },
       { session }
     );
 
     await session.commitTransaction();
 
-    // Send emails and WhatsApp alerts (failures never block the booking)
-    const [emailSent, whatsappAlertSent] = await Promise.all([
-      sendBookingEmails(savedBooking),
-      sendWhatsappAlerts(savedBooking)
-    ]);
+    // Send emails
+    const emailSent = await sendBookingEmails(savedBooking);
 
-    const { paymentProof, ...bookingData } = savedBooking.toObject();
     res.status(201).json({
-      ...bookingData,
+      ...savedBooking.toObject(),
       emailSent,
-      whatsappAlertSent,
       message: 'Booking created successfully'
     });
 
   } catch (error) {
     await session.abortTransaction();
     console.error('Booking creation error:', error);
-    res.status(error.status || 400).json({
-      message: error.status ? error.message : 'Failed to create booking',
-      error: error.message
+    res.status(400).json({ 
+      message: 'Failed to create booking',
+      error: error.message 
     });
   } finally {
     session.endSession();
