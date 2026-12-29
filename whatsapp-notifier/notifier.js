@@ -20,6 +20,9 @@ const { MongoClient } = require('mongodb');
 
 const PREVIEW = process.argv.includes('--preview');
 const STATE_FILE = path.join(__dirname, 'sent-bookings.json');
+// Online mode (Render or any server): the WhatsApp login, settings and the list of sent bookings
+// are kept in MongoDB instead of files, and the setup page needs a password.
+const CLOUD = /^(1|true|yes)$/i.test(String(process.env.CLOUD || '').trim()) || !!process.env.RENDER;
 
 const config = {
   mongoUri: (process.env.MONGODB_URI || '').trim(),
@@ -119,9 +122,33 @@ function guestMessage(b) {
 
 // ---------------------------------------------------------------- state
 
-function loadState() {
+// Online mode: a small database of its own ("whatsapp_notifier") that this program may write to.
+let store = null; // { login, kv }
+
+async function openStore() {
+  const uri = (process.env.STORE_MONGODB_URI || process.env.MONGODB_URI || '').trim();
+  if (!uri) throw new Error('MONGODB_URI is not set on the server.');
+  const client = new MongoClient(uri, { serverSelectionTimeoutMS: 15000 });
+  await client.connect();
+  const d = client.db(process.env.STORE_DB || 'whatsapp_notifier');
+  store = { login: d.collection('login'), kv: d.collection('settings') };
   try {
-    const s = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    await store.kv.updateOne({ _id: 'started' }, { $set: { at: new Date() } }, { upsert: true });
+  } catch (e) {
+    throw new Error(
+      'The database user cannot save data. In MongoDB Atlas → Database Access, edit the user and add the role ' +
+        `"readWrite" on the database "${d.databaseName}".`
+    );
+  }
+  log(`Saving login and settings in the database "${d.databaseName}".`);
+}
+
+async function loadState() {
+  try {
+    const s = CLOUD
+      ? await store.kv.findOne({ _id: 'state' })
+      : JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
+    if (!s) throw new Error('none');
     return { since: new Date(s.since), sent: s.sent || {} };
   } catch (e) {
     // First run: start from now so old bookings are not messaged.
@@ -129,11 +156,61 @@ function loadState() {
   }
 }
 
-function saveState(state) {
-  // keep the file small: remember the last 500 bookings
+async function saveState(state) {
+  // keep it small: remember the last 500 bookings
   const ids = Object.keys(state.sent).slice(-500);
   const sent = Object.fromEntries(ids.map((id) => [id, state.sent[id]]));
-  fs.writeFileSync(STATE_FILE, JSON.stringify({ since: state.since.toISOString(), sent }, null, 2));
+  if (CLOUD) {
+    await store.kv.replaceOne({ _id: 'state' }, { since: state.since.toISOString(), sent }, { upsert: true });
+  } else {
+    fs.writeFileSync(STATE_FILE, JSON.stringify({ since: state.since.toISOString(), sent }, null, 2));
+  }
+}
+
+// WhatsApp login kept in MongoDB (online mode), same format as Baileys' own file storage.
+async function useMongoAuthState(col, { initAuthCreds, BufferJSON, proto }) {
+  const write = (id, data) => ({
+    replaceOne: { filter: { _id: id }, replacement: { v: JSON.stringify(data, BufferJSON.replacer) }, upsert: true },
+  });
+  const read = async (id) => {
+    const doc = await col.findOne({ _id: id });
+    return doc ? JSON.parse(doc.v, BufferJSON.reviver) : null;
+  };
+  const creds = (await read('creds')) || initAuthCreds();
+  return {
+    state: {
+      creds,
+      keys: {
+        get: async (type, ids) => {
+          const out = {};
+          const docs = await col.find({ _id: { $in: ids.map((id) => `${type}-${id}`) } }).toArray();
+          for (const doc of docs) {
+            let value = JSON.parse(doc.v, BufferJSON.reviver);
+            if (type === 'app-state-sync-key' && value) value = proto.Message.AppStateSyncKeyData.fromObject(value);
+            out[doc._id.slice(type.length + 1)] = value;
+          }
+          return out;
+        },
+        set: async (data) => {
+          const ops = [];
+          for (const category of Object.keys(data)) {
+            for (const id of Object.keys(data[category])) {
+              const value = data[category][id];
+              const key = `${category}-${id}`;
+              ops.push(value ? write(key, value) : { deleteOne: { filter: { _id: key } } });
+            }
+          }
+          if (ops.length) await col.bulkWrite(ops, { ordered: false });
+        },
+      },
+    },
+    saveCreds: () => col.bulkWrite([write('creds', creds)]),
+  };
+}
+
+async function clearLogin() {
+  if (CLOUD) await store.login.deleteMany({});
+  else fs.rmSync(AUTH_DIR, { recursive: true, force: true });
 }
 
 // ---------------------------------------------------------------- settings (.env)
@@ -154,6 +231,24 @@ function saveEnv(values) {
     process.env[key] = String(value).trim();
   }
   fs.writeFileSync(ENV_FILE, text.replace(/^\n+/, ''));
+}
+
+// Admin numbers and the customer on/off switch: .env file on a computer, database when online.
+async function saveSettings(values) {
+  if (!CLOUD) return saveEnv(values);
+  for (const [key, value] of Object.entries(values)) process.env[key] = String(value).trim();
+  await store.kv.updateOne({ _id: 'settings' }, { $set: values }, { upsert: true });
+  return undefined;
+}
+
+async function loadSettings() {
+  if (CLOUD) {
+    const s = await store.kv.findOne({ _id: 'settings' });
+    for (const key of ['ALERT_NUMBERS', 'SEND_TO_GUEST']) {
+      if (s && typeof s[key] === 'string') process.env[key] = s[key];
+    }
+  }
+  reloadConfig();
 }
 
 function reloadConfig() {
@@ -275,7 +370,9 @@ async function startWhatsapp() {
   const QRCode = require('qrcode');
   const logger = require('pino')({ level: 'silent' });
 
-  const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+  const { state, saveCreds } = CLOUD
+    ? await useMongoAuthState(store.login, baileys)
+    : await useMultiFileAuthState(AUTH_DIR);
   let version;
   try {
     ({ version } = await fetchLatestBaileysVersion());
@@ -318,7 +415,7 @@ async function startWhatsapp() {
         log('WhatsApp was logged out from the phone – showing a new QR code…');
         status.whatsapp = 'starting';
         status.whatsappNote = 'The phone was unlinked. Preparing a new QR code…';
-        fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+        await clearLogin().catch((e) => log('Could not clear the old login:', e.message));
       } else {
         status.whatsapp = 'starting';
         status.whatsappNote = code === DisconnectReason.restartRequired ? 'Linked! Connecting…' : 'Reconnecting…';
@@ -416,15 +513,27 @@ async function processNewBookings(client, bookings, state) {
       }
     }
     state.sent[id] = results;
-    saveState(state);
+    await saveState(state);
   }
   state.since = checkStarted;
-  saveState(state);
+  await saveState(state);
 }
 
 // ---------------------------------------------------------------- setup page
 
-const PORT = parseInt(process.env.SETUP_PORT, 10) || 3005;
+const PORT = parseInt(process.env.PORT || process.env.SETUP_PORT, 10) || 3005;
+const SETUP_PASSWORD = String(process.env.SETUP_PASSWORD || '').trim();
+
+// Online, the setup page is on the internet, so it asks for SETUP_PASSWORD (any username).
+function passwordOk(req) {
+  if (!SETUP_PASSWORD) return !CLOUD;
+  const m = /^Basic\s+(.+)$/i.exec(req.headers.authorization || '');
+  if (!m) return false;
+  const given = Buffer.from(m[1], 'base64').toString('utf8').split(':').slice(1).join(':');
+  const a = Buffer.from(given);
+  const b = Buffer.from(SETUP_PASSWORD);
+  return a.length === b.length && require('crypto').timingSafeEqual(a, b);
+}
 
 const PAGE = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -488,8 +597,8 @@ async function refresh(){
   if(!loaded){document.getElementById('alerts').value=s.alertNumbers.map(n=>n.replace(/^91/,'')).join(', ');document.getElementById('guest').checked=s.sendToGuest;loaded=true;}
   const dbOk=s.db==='ok';
   document.getElementById('n4').className='num'+(dbOk?' done':'');
-  document.getElementById('dbForm').style.display=dbOk?'none':'block';
-  document.getElementById('dbState').innerHTML=dbOk?'<p class="ok">✓ Connected to your bookings</p><p class="muted">'+esc(s.dbNote)+'</p><button class="link" onclick="document.getElementById(\\'dbForm\\').style.display=\\'block\\'">Change</button>'
+  document.getElementById('dbForm').style.display=(dbOk||s.cloud)?'none':'block';
+  document.getElementById('dbState').innerHTML=dbOk?'<p class="ok">✓ Connected to your bookings</p><p class="muted">'+esc(s.dbNote)+'</p>'+(s.cloud?'':'<button class="link" onclick="document.getElementById(\\'dbForm\\').style.display=\\'block\\'">Change</button>')
     : s.db==='connecting'?'<p>Connecting…</p>' : s.db==='error'?'<p class="bad">'+esc(s.dbNote)+'</p>':'';
   const wa=document.getElementById('waState');const waOk=s.whatsapp==='ready';
   document.getElementById('n1').className='num'+(waOk?' done':'');
@@ -501,7 +610,7 @@ async function refresh(){
   document.getElementById('testBtn').disabled=!waOk;
   const all=dbOk&&waOk;
   document.getElementById('n3').className='num'+(s.sentCount?' done':'');
-  document.getElementById('summary').innerHTML=all?'<p class="ok">✓ Running. New bookings are checked every '+s.everySeconds+' seconds.</p><p class="muted">Keep this computer on and the black window open.</p>':(waOk&&!dbOk?'<p class="bad">WhatsApp is linked. Finish step 4 so real bookings are sent automatically.</p>':'<p class="bad">Not running yet: finish the steps above.</p>');
+  document.getElementById('summary').innerHTML=all?'<p class="ok">✓ Running. New bookings are checked every '+s.everySeconds+' seconds.</p><p class="muted">'+(s.cloud?'Running online, day and night. No computer needs to stay on.':'Keep this computer on and the black window open.')+'</p>':(waOk&&!dbOk?'<p class="bad">WhatsApp is linked. Finish step 4 so real bookings are sent automatically.</p>':'<p class="bad">Not running yet: finish the steps above.</p>');
   document.getElementById('recent').innerHTML=s.recent.map(r=>'<tr><td>'+new Date(r.at).toLocaleString()+'</td><td>+'+esc(r.to)+'</td><td>'+esc(r.what)+'</td><td>'+(r.ok?'<span class="ok">sent</span>':'<span class="bad">failed</span>')+'</td></tr>').join('');
 }
 async function saveDb(){const v=document.getElementById('mongo').value.trim();if(!v)return;document.getElementById('dbState').innerHTML='<p>Connecting…</p>';await api('/settings',{mongoUri:v});document.getElementById('mongo').value='';refresh();}
@@ -554,22 +663,35 @@ function startSetupPage(getClient) {
       res.end(JSON.stringify(obj));
     };
     try {
+      if (req.url === '/health') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        return res.end(`ok whatsapp=${status.whatsapp} db=${status.db}`);
+      }
+      if (!passwordOk(req)) {
+        if (CLOUD && !SETUP_PASSWORD) {
+          res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8' });
+          return res.end('Set SETUP_PASSWORD on the server to open this page.');
+        }
+        res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="Kedarling WhatsApp", charset="UTF-8"' });
+        return res.end('Password needed');
+      }
       if (req.method === 'GET' && req.url === '/') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         return res.end(PAGE);
       }
       if (req.method === 'GET' && req.url === '/status') {
-        return json({ ...status, alertNumbers: config.alertNumbers, sendToGuest: config.sendToGuest, everySeconds: config.everySeconds });
+        return json({ ...status, cloud: CLOUD, alertNumbers: config.alertNumbers, sendToGuest: config.sendToGuest, everySeconds: config.everySeconds });
       }
       if (req.method === 'POST' && req.url === '/settings') {
         const body = await readBody(req);
         const values = {};
-        if (typeof body.mongoUri === 'string' && body.mongoUri.trim()) values.MONGODB_URI = body.mongoUri.trim();
+        // Online, the database link comes only from the server's settings, never from this page.
+        if (!CLOUD && typeof body.mongoUri === 'string' && body.mongoUri.trim()) values.MONGODB_URI = body.mongoUri.trim();
         if (typeof body.alertNumbers === 'string') {
           values.ALERT_NUMBERS = body.alertNumbers.split(',').map(toWhatsappNumber).filter(Boolean).join(',');
         }
         if (typeof body.sendToGuest === 'boolean') values.SEND_TO_GUEST = String(body.sendToGuest);
-        saveEnv(values);
+        await saveSettings(values);
         reloadConfig();
         if (values.MONGODB_URI) await connectDb();
         return json({ ok: true });
@@ -607,8 +729,8 @@ function startSetupPage(getClient) {
         } catch (e) {
           /* ignore */
         }
-        fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-        setTimeout(() => process.exit(1), 500); // start script restarts with a new QR
+        await clearLogin().catch(() => {});
+        setTimeout(() => process.exit(1), 500); // start script (or the server) restarts with a new QR
         return undefined;
       }
       res.writeHead(404);
@@ -625,10 +747,10 @@ function startSetupPage(getClient) {
     }
     throw e;
   });
-  server.listen(PORT, '127.0.0.1', () => {
-    const url = `http://localhost:${PORT}`;
+  server.listen(PORT, CLOUD ? '0.0.0.0' : '127.0.0.1', () => {
+    const url = CLOUD ? process.env.RENDER_EXTERNAL_URL || `port ${PORT}` : `http://localhost:${PORT}`;
     log(`Setup page: ${url}`);
-    if (!process.argv.includes('--no-open')) {
+    if (!CLOUD && !process.argv.includes('--no-open')) {
       const { exec } = require('child_process');
       const cmd = process.platform === 'win32' ? `start "" ${url}` : process.platform === 'darwin' ? `open ${url}` : `xdg-open ${url}`;
       exec(cmd, () => {});
@@ -652,6 +774,21 @@ async function main() {
   }
 
   startSetupPage(() => wa);
+  if (CLOUD) {
+    try {
+      await openStore();
+      await loadSettings();
+    } catch (e) {
+      status.whatsapp = 'error';
+      status.whatsappNote = e.message;
+      log('Cannot start:', e.message);
+      return; // keep the setup page up so the reason can be seen
+    }
+    // A free Render server sleeps after 15 minutes without visits; a visit to itself keeps it awake.
+    if (process.env.RENDER_EXTERNAL_URL && !/^(0|false|no)$/i.test(String(process.env.KEEP_AWAKE || ''))) {
+      setInterval(() => fetch(`${process.env.RENDER_EXTERNAL_URL}/health`).catch(() => {}), 10 * 60 * 1000);
+    }
+  }
   startWhatsapp().catch((e) => {
     status.whatsapp = 'error';
     status.whatsappNote = `WhatsApp could not start: ${e.message}`;
@@ -660,8 +797,8 @@ async function main() {
   connectDb();
   const client = wa;
 
-  const state = loadState();
-  saveState(state);
+  const state = await loadState();
+  await saveState(state);
 
   let busy = false;
   setInterval(async () => {

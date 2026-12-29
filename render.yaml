@@ -1,0 +1,27 @@
+# Render.com setup for the WhatsApp booking messages (whatsapp-notifier folder).
+# Render → New → Blueprint → choose this repository. It asks for the values marked sync: false.
+services:
+  - type: web
+    name: kedarling-whatsapp
+    runtime: node
+    rootDir: whatsapp-notifier
+    plan: free
+    region: singapore
+    buildCommand: npm ci --omit=dev
+    startCommand: node notifier.js
+    healthCheckPath: /health
+    envVars:
+      - key: CLOUD
+        value: "true"
+      - key: NODE_VERSION
+        value: "20"
+      - key: MONGODB_URI
+        sync: false
+      - key: SETUP_PASSWORD
+        sync: false
+      - key: ALERT_NUMBERS
+        sync: false
+      - key: SEND_TO_GUEST
+        value: "true"
+      - key: HOTEL_MAP
+        value: https://maps.google.com/?q=16.6945463653094,74.21958054196855
