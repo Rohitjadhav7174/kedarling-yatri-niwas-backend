@@ -18,6 +18,7 @@ app.use(cors({
     
     const allowedOrigins = [
       'https://kedarlingyatrinivas.com',
+      'https://kedarling-yatri-niwas-frontend.vercel.app',
       'http://localhost:3000',
       'http://localhost:3001'
     ];
